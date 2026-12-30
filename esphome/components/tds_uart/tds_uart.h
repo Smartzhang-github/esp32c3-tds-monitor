@@ -36,7 +36,7 @@ namespace tds_uart {
  *        Byte7~8(rx6,rx7)=标准液浓度(uS/cm x10,大端), Byte9~10(rx8,rx9)=校准溶液温度(0.1C,大端)
  *   0x82 NTC 校准信息: Byte4(rx3)=0未校/1已校, Byte5(rx4)=通道,
  *        Byte6~7(rx5,rx6)=校准溶液温度(0.1C,大端)
- *   0x83/0x84 校准应答信号
+ *   0x83/0x84 校准应答信号: Byte4~10 仅为 Data, 协议未定义通道字节, 不校验通道
  *   0x85 电导率与温度: Byte4(rx3)=通道, Byte5~6(rx4,rx5)=电导率(uS/cm x10,大端),
  *        Byte7~8(rx6,rx7)=温度(0.1C,大端)
  *
@@ -89,6 +89,7 @@ class TDSUARTComponent : public Component, public uart::UARTDevice {
   void set_status_(const std::string &status);
   void publish_cal_state_(const std::string &state);
   void finish_cal_read_();
+  void on_cal_ack_();
 
   sensor::Sensor *tds_sensor_1_{nullptr};
   sensor::Sensor *tds_sensor_2_{nullptr};
@@ -127,6 +128,10 @@ class TDSUARTComponent : public Component, public uart::UARTDevice {
   bool cal_wait_reply_{false};       // 在途指令为 0x03/0x04 校准指令
   uint8_t cal_pending_channel_{0};   // 校准指令通道, 用于状态文案
   uint32_t cal_post_read_ms_{0};     // 校准应答后延迟复核时间
+  uint32_t cal_ack_window_ms_{0};    // 校准应答迟到接收窗口(超时后仍接受 0x83/0x84)
+  uint8_t cal_verify_channel_{0};    // 待复核通道, 0=无
+  uint8_t cal_verify_kind_{0};       // 待复核类型: 1=TDS(0x81), 2=温度(0x82)
+  bool cal_verify_ok_{false};        // 复核结果: 芯片已校准标志
 
   // 校准读取: 0x01 CH1 -> 0x01 CH2 -> 0x02 CH1 -> 0x02 CH2
   bool cal_read_active_{false};
