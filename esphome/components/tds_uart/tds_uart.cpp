@@ -112,7 +112,12 @@ void TDSUARTComponent::send_tds_cal(uint8_t channel, float ppm) {
   Command c{0x03, channel, 0x01, static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value & 0xFF), channel};
   this->clear_queue_();
   this->cal_read_active_ = false;
+  this->cal_wait_reply_ = false;
   this->cal_post_read_ms_ = 0;
+  this->cal_ack_window_ms_ = 0;
+  this->cal_verify_channel_ = channel;
+  this->cal_verify_kind_ = 1;
+  this->cal_verify_ok_ = false;
   this->enqueue_(c);  // 若当前有在途帧, 等其应答/超时后再发
   this->set_status_("CH" + std::to_string(channel) + " TDS 校准已发送");
 }
@@ -126,7 +131,12 @@ void TDSUARTComponent::send_temp_cal(uint8_t channel, float celsius) {
   Command c{0x04, channel, static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value & 0xFF), 0x00, channel};
   this->clear_queue_();
   this->cal_read_active_ = false;
+  this->cal_wait_reply_ = false;
   this->cal_post_read_ms_ = 0;
+  this->cal_ack_window_ms_ = 0;
+  this->cal_verify_channel_ = channel;
+  this->cal_verify_kind_ = 2;
+  this->cal_verify_ok_ = false;
   this->enqueue_(c);  // 若当前有在途帧, 等其应答/超时后再发
   this->set_status_("CH" + std::to_string(channel) + " 温度校准已发送");
 }
@@ -151,6 +161,23 @@ void TDSUARTComponent::finish_cal_read_() {
   this->cal_read_active_ = false;
   const char *msg = this->cal_read_ok_ == 4 ? "读取完成 4/4" : "读取部分完成";
   this->publish_cal_state_(std::string(msg) + " (" + std::to_string(this->cal_read_ok_) + "/4)");
+
+  if (this->cal_verify_channel_ != 0) {
+    const std::string ch = "CH" + std::to_string(this->cal_verify_channel_);
+    const std::string kind = this->cal_verify_kind_ == 1 ? " TDS" : " 温度";
+    this->set_status_(ch + kind + (this->cal_verify_ok_ ? " 校准成功" : " 校准未完成"));
+    this->cal_verify_channel_ = 0;
+    this->cal_verify_kind_ = 0;
+    this->cal_verify_ok_ = false;
+  }
+}
+
+void TDSUARTComponent::on_cal_ack_() {
+  this->cal_wait_reply_ = false;
+  this->cal_ack_window_ms_ = 0;
+  this->set_status_("CH" + std::to_string(this->cal_pending_channel_) + " 校准完成, 复核中...");
+  if (this->cal_post_read_ms_ == 0)
+    this->cal_post_read_ms_ = millis() + CAL_POST_READ_MS;
 }
 
 void TDSUARTComponent::feed_byte_(uint8_t byte) {
@@ -175,13 +202,23 @@ void TDSUARTComponent::handle_frame_() {
     return;
 
   const uint8_t cmd = this->rx_buffer_[2];
+  const uint32_t now = millis();
+
+  // 迟到的 0x83/0x84 校准应答: 500ms 超时后 1200ms 内仍接受, 不解除当前在途帧
+  if ((cmd == 0x83 || cmd == 0x84) && this->cal_ack_window_ms_ != 0 &&
+      now <= this->cal_ack_window_ms_) {
+    this->on_cal_ack_();
+    return;
+  }
+
   const uint8_t expect = this->inflight_cmd_ != 0 ? this->expect_reply_(this->inflight_cmd_) : 0;
   bool match = (expect != 0 && cmd == expect);
 
-  // 校验应答通道: 0x85/0x83/0x84 在 Byte4(rx3), 0x81/0x82 在 Byte5(rx4)
+  // 校验应答通道: 0x85 在 Byte4(rx3), 0x81/0x82 在 Byte5(rx4);
+  // 0x83/0x84 协议未定义通道字节, 不做通道校验
   uint8_t rx_ch = 0;
   bool check_ch = false;
-  if (cmd == 0x85 || cmd == 0x83 || cmd == 0x84) {
+  if (cmd == 0x85) {
     rx_ch = this->rx_buffer_[3];
     check_ch = true;
   } else if (cmd == 0x81 || cmd == 0x82) {
@@ -248,17 +285,20 @@ void TDSUARTComponent::handle_frame_() {
         s->publish_state(calibrated == 1 ? t_raw / 10.0f : NAN);
     }
 
+    if (this->cal_verify_channel_ == rx_ch &&
+        ((this->cal_verify_kind_ == 1 && cmd == 0x81) ||
+         (this->cal_verify_kind_ == 2 && cmd == 0x82)) &&
+        calibrated == 1) {
+      this->cal_verify_ok_ = true;
+    }
+
     if (this->cal_read_active_) {
       this->cal_read_ok_++;
       this->publish_cal_state_("读取中 " + std::to_string(this->cal_read_ok_) + "/4");
     }
   } else if (cmd == 0x83 || cmd == 0x84) {
-    // 校准应答信号: Byte4(rx[3]) 为通道
-    if (this->cal_wait_reply_)
-      this->cal_wait_reply_ = false;
-    this->set_status_("CH" + std::to_string(rx_ch) + " 校准完成, 复核中...");
-    // 校准后延迟 300ms 读回芯片校准信息, 确认结果
-    this->cal_post_read_ms_ = millis() + CAL_POST_READ_MS;
+    // 校准应答信号: 协议未定义通道字节, 仅凭 cmd 匹配并启动 300ms 后复核
+    this->on_cal_ack_();
   }
 }
 
@@ -282,9 +322,14 @@ void TDSUARTComponent::loop() {
     this->inflight_ch_ = 0;
     if (this->cal_wait_reply_) {
       this->cal_wait_reply_ = false;
-      this->set_status_("CH" + std::to_string(this->cal_pending_channel_) + " 校准应答超时");
+      // 校准可能已执行但应答迟到/丢失: 保留 1200ms 迟到窗口并立即启动复核
+      this->cal_ack_window_ms_ = now + 1200;
+      this->set_status_("CH" + std::to_string(this->cal_pending_channel_) + " 校准指令已发送, 复核中...");
+      this->cal_post_read_ms_ = now + CAL_POST_READ_MS;
     }
   }
+  if (this->cal_ack_window_ms_ != 0 && now > this->cal_ack_window_ms_)
+    this->cal_ack_window_ms_ = 0;
 
   if (this->cal_post_read_ms_ != 0 && now >= this->cal_post_read_ms_) {
     this->cal_post_read_ms_ = 0;
