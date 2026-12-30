@@ -1,0 +1,539 @@
+# ESP32-C3 双路 TDS / NTC 温度监测
+# 接线（ESP32-C3 SuperMini TH，按用户原理图）：
+#   TDS 模块 TX -> GPIO21(RX), 模块 RX -> GPIO20(TX), 模块 GND -> GND, 模块 5V -> 5V
+#   OLED SPI: SCL/SCK -> GPIO4, SDA/MOSI -> GPIO6, DC -> GPIO3, CS -> GPIO7, RST -> GPIO10
+#   （接口图上 RST 在 GPIO10；CS 图未标，暂用 GPIO7，若模块 CS 已接地可忽略）
+#   BOOT 按键 -> GPIO9 对地（板载，按下为低）
+#   板载蓝灯 -> GPIO8（若你的板子蓝灯在别的脚，改 substitutions.led_pin）
+# 首次烧录后无预置 WiFi 密码：连接 "TDS-Monitor AP" 热点或蓝牙 Improv 配网。
+# 5 页: page1 双列 / page2 CH1 / page3 CH2 / page4 校准 / page5 WiFi 信息。
+# 短按翻页；page1-3 长按 3s 切 TDS(ppm)/EC(uS/cm)；page5 长按 5s 清空 WiFi 重启。
+# 切到 page4 校准页自动从芯片读取校准信息。摄氏度用自定义符号(小圆圈+C)绘制。
+# WiFi 发射功率固定 8.5dB（不是 RSSI 门槛）。
+# 采样节奏：每通道 250ms 采样一次，4 次平均后 1s 刷新 OLED；
+# HA 每 5s 检查一次，仅数值(0.1 精度)变化时上传。
+
+substitutions:
+  name: tds-monitor
+  friendly_name: "TDS Monitor"
+  # 模块 TX 接 GPIO20、模块 RX 接 GPIO21（用户实接）。UART 需交叉:
+  # ESP32 的 RX 接模块 TX -> rx_pin=GPIO20；ESP32 的 TX 接模块 RX -> tx_pin=GPIO21
+  tds_tx_pin: GPIO21
+  tds_rx_pin: GPIO20
+  spi_clk_pin: GPIO4
+  spi_mosi_pin: GPIO6
+  oled_dc_pin: GPIO3
+  oled_cs_pin: GPIO7
+  oled_rst_pin: GPIO10
+  key_pin: GPIO9
+  led_pin: GPIO8
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+# BLE 配网: 手机/HA 可通过蓝牙发现 "TDS-Monitor" 并下发 WiFi 凭据,
+# 替代 captive portal 热点方式。已连上 WiFi 时仍可被重新配网。
+# improv_ble 为 2026.10+ 组件名（公司群辉已升级 ESPHome 到 2026.12.1）。
+improv_ble:
+  authorizer: none
+  wifi_timeout: 60s
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [tds_uart]
+
+wifi:
+  output_power: 8.5dB
+  ap:
+    ssid: "TDS-Monitor AP"
+    # 无密码，便于 captive portal 配网
+  on_connect:
+    - lambda: 'id(wifi_ok) = true;'
+  on_disconnect:
+    - lambda: 'id(wifi_ok) = false;'
+
+captive_portal:
+
+logger:
+  # C3 SuperMini 是原生 USB；日志走 USB，避免占用 GPIO20/21 的 TDS 串口
+  # 串口只保留纯指令帧，不输出任何附加日志信息
+  hardware_uart: USB_CDC
+  level: NONE
+api:
+ota:
+
+globals:
+  - id: page_no
+    type: int
+    initial_value: "0"
+  - id: unit_ppm
+    type: bool
+    initial_value: "true"
+  - id: key_down_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: wifi_ok
+    type: bool
+    initial_value: "false"
+  - id: click_count
+    type: int
+    initial_value: "0"
+  - id: last_click_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: long_press_fired
+    type: bool
+    initial_value: "false"
+
+# TDS 模块串口: 9600 8N1
+uart:
+  - id: tds_bus
+    tx_pin: ${tds_tx_pin}
+    rx_pin: ${tds_rx_pin}
+    baud_rate: 9600
+
+spi:
+  clk_pin: ${spi_clk_pin}
+  mosi_pin: ${spi_mosi_pin}
+
+# 案例点阵字体(从 OLED 资料 LQ12864.c 的 F6x8/F8X16 字模提取, 硬边无抗锯齿)
+font:
+  - file: fonts/case6x8.bdf
+    id: font_small
+  - file: fonts/case8x16.bdf
+    id: font_big
+
+display:
+  - platform: ssd1306_spi
+    model: "SSD1306 128x64"
+    cs_pin: ${oled_cs_pin}
+    dc_pin: ${oled_dc_pin}
+    reset_pin: ${oled_rst_pin}
+    # 龙丘 LQ12864/SSD1306: SCL 空闲低、上升沿锁存 = MODE0；
+    # ESPHome 默认 MODE3 + 8MHz 会导致该屏不亮，显式降为 MODE0 / 1MHz
+    spi_mode: MODE0
+    data_rate: 1MHz
+    update_interval: 1000ms
+    lambda: |-
+      // WiFi 均匀扇形图标点阵 (15x12), 与 tools/wifi_icon.py 共用同一份数据
+      // level: -1=底点(恒亮), 0=内弧(小), 1=外弧(大), -9=空
+      static const int8_t WIFI_ICON[12][15] = {
+        {-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9},
+        {-9,-9,-9,-9,-9, 1, 1, 1, 1, 1,-9,-9,-9,-9,-9},
+        {-9,-9, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,-9,-9},
+        {-9, 1, 1, 1,-9,-9,-9,-9,-9,-9,-9, 1, 1, 1,-9},
+        { 1, 1,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9, 1, 1},
+        {-9,-9,-9,-9,-9, 0, 0, 0, 0, 0,-9,-9,-9,-9,-9},
+        {-9,-9,-9, 0, 0,-9,-9,-9,-9,-9, 0, 0,-9,-9,-9},
+        {-9,-9,-9, 0,-9,-9,-9,-9,-9,-9,-9, 0,-9,-9,-9},
+        {-9,-9,-9,-9,-9,-9,-1,-1,-1,-9,-9,-9,-9,-9,-9},
+        {-9,-9,-9,-9,-9,-9,-1,-1,-1,-9,-9,-9,-9,-9,-9},
+        {-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9},
+        {-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9,-9},
+      };
+      // 数值格式化: 无数据(NAN)显示占位符
+      auto n1 = [](float v) -> std::string {
+        if (std::isnan(v)) return "--.-";
+        char b[16]; snprintf(b, sizeof(b), "%.1f", v); return std::string(b);
+      };
+      // 自定义摄氏度符号: 小圆圈(degree) + 大写C, 与 tools/preview_layout.py 一致
+      auto draw_celsius = [&](int x, int y) {
+        const int ring[4][2] = {{1,0},{0,1},{2,1},{1,2}};
+        for (auto &p : ring) it.filled_rectangle(x + p[0], y + p[1], 1, 1);
+        it.printf(x + 3, y, id(font_small), "C");
+      };
+      // RSSI -> 信号档: 2=双弧+点, 1=内弧+点, 0=仅点
+      const float rssi = id(wifi_rssi).state;
+      int bars = 0;
+      if (id(wifi_ok) && !std::isnan(rssi)) {
+        if (rssi >= -60) bars = 2;
+        else if (rssi >= -70) bars = 1;
+      }
+      auto draw_header = [&](const char *title) {
+        it.printf(0, 2, id(font_small), "%s", title);
+        for (int iy = 0; iy < 12; iy++) {
+          for (int ix = 0; ix < 15; ix++) {
+            const int8_t lv = WIFI_ICON[iy][ix];
+            if (lv == -9) continue;
+            if (lv == -1 || lv < bars)
+              it.filled_rectangle(112 + ix, iy, 1, 1);
+          }
+        }
+        it.line(0, 12, 127, 12);
+      };
+      const bool ppm = id(unit_ppm);
+      it.fill(COLOR_OFF);
+      switch (id(page_no)) {
+        case 0: {  // page1: 双列主页 CH1/CH2
+          draw_header(ppm ? "TDS MONITOR" : "EC MONITOR");
+          it.line(64, 13, 64, 63);
+          const char *unit = ppm ? "PPM" : "us/cm";
+          const int uw = strlen(unit) * 6;
+          for (int col = 0; col < 2; col++) {
+            // 用户手调布局: 统一列基准 x=1/66, 大字/温度列内居中并下移
+            const int bx = col == 0 ? 1 : 66;
+            const float v = col == 0 ? id(disp_tds_1).state : id(disp_tds_2).state;
+            const float t = col == 0 ? id(disp_temp_1).state : id(disp_temp_2).state;
+            it.printf(bx, 15, id(font_small), "CH%d", col + 1);
+            it.printf(bx + 63 - uw - 3, 15, id(font_small), "%s", unit);
+            const float shown = ppm ? v : v * 2.0f;
+            std::string sbig = n1(shown);
+            const int big_x = bx + 5 + (48 - (int) sbig.size() * 8) / 2;
+            it.printf(big_x, 27, id(font_big), "%s", sbig.c_str());
+            std::string stmp = n1(t);
+            const int tmp_x = bx + 9 + (24 - (int) stmp.size() * 6) / 2;
+            it.printf(tmp_x, 50, id(font_small), "%s", stmp.c_str());
+            draw_celsius(tmp_x + 27, 50);
+          }
+          break;
+        }
+        case 1:  // page2 CH1 / page3 CH2: 大字数值居中 + 单位 + 温度
+        case 2: {
+          const bool ch1 = (id(page_no) == 1);
+          const float v = ch1 ? id(disp_tds_1).state : id(disp_tds_2).state;
+          const float t = ch1 ? id(disp_temp_1).state : id(disp_temp_2).state;
+          draw_header(ch1 ? "TDS MONITOR  CH1" : "TDS MONITOR  CH2");
+          const float shown = ppm ? v : v * 2.0f;
+          const char *unit = ppm ? "PPM" : "us/cm";
+          std::string sv = n1(shown);
+          const int nw = sv.size() * 8;
+          const int uw = strlen(unit) * 6;
+          // 数值+单位整体水平居中: 数值中心固定, 短数值(如1.8)不再靠左
+          const int sx = (128 - (nw + 2 + uw)) / 2;
+          it.printf(sx, 24, id(font_big), "%s", sv.c_str());
+          it.printf(sx + nw + 2, 31, id(font_small), "%s", unit);
+          std::string st = n1(t);
+          const int tx = 45;
+          it.printf(tx, 46, id(font_small), "%s", st.c_str());
+          draw_celsius(tx + 27, 46);
+          break;
+        }
+        case 3: {  // page4: 校准信息 (从芯片读回)
+          draw_header("CALIBRATION");
+          // 用户手调: X=2, 温度组下移拉开间距, ℃@62,43
+          it.printf(2, 16, id(font_small), "TDS CAL (PPM)");
+          it.printf(2, 27, id(font_small), "CH1:%s CH2:%s",
+                    n1(id(chip_cal_tds_1).state).c_str(), n1(id(chip_cal_tds_2).state).c_str());
+          it.printf(2, 43, id(font_small), "TEMP CAL (");
+          draw_celsius(62, 43);
+          it.printf(74, 43, id(font_small), ")");
+          it.printf(2, 54, id(font_small), "CH1:%s CH2:%s",
+                    n1(id(chip_cal_temp_1).state).c_str(), n1(id(chip_cal_temp_2).state).c_str());
+          break;
+        }
+        case 4: {  // page5: WiFi 信息, 长按 5s 重置
+          std::string ssid = id(wifi_ssid).state;
+          if (ssid.empty()) ssid = "--";
+          if (ssid.size() > 18) ssid = ssid.substr(0, 18);
+          std::string ip = id(wifi_ip).state;
+          if (ip.empty()) ip = "--";
+          if (ip.size() > 15) ip = ip.substr(0, 15);
+          draw_header("WIFI INFO");
+          // 用户手调: 整体下移 1px(含分隔线)
+          it.printf(1, 16, id(font_small), "SSID:%s", ssid.c_str());
+          if (std::isnan(rssi))
+            it.printf(1, 27, id(font_small), "RSSI:-- dBm");
+          else
+            it.printf(1, 27, id(font_small), "RSSI:%.0f dBm", rssi);
+          it.printf(1, 38, id(font_small), "IP:%s", ip.c_str());
+          it.line(0, 51, 127, 51);
+          it.printf(1, 54, id(font_small), "Hold 5s -> reset WiFi");
+          break;
+        }
+      }
+# BOOT 按键: 短按翻页(5 页循环)；
+#   - page1/page2/page3(索引0/1/2) 长按 >=3s: 切换 TDS(ppm) / EC(uS/cm)
+#   - page5(索引4, WiFi 信息页) 长按 >=5s: 恢复出厂设置(清空 WiFi 凭据并重启)
+#   - 切到 page4(索引3, 校准页) 自动从芯片读取校准信息
+binary_sensor:
+  - platform: gpio
+    id: boot_key
+    pin:
+      number: ${key_pin}
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - lambda: |-
+          id(key_down_ms) = millis();
+          id(long_press_fired) = false;
+    on_release:
+      - lambda: |-
+          const uint32_t held = millis() - id(key_down_ms);
+          // 长按已在 interval 中到达阈值时即时触发, 松开不再重复动作
+          if (id(long_press_fired))
+            return;
+          // 仅短按翻页; 长按但阈值未触发(如校准页)不翻页
+          if (held < 3000) {
+            id(page_no) = (id(page_no) + 1) % 5;
+            if (id(page_no) == 3)
+              id(tds_hub).read_calibration();
+          }
+
+# WiFi 未连接: 蓝灯 200ms 快闪；连接成功: 熄灭
+switch:
+  - platform: gpio
+    id: status_led
+    name: "状态指示灯"
+    pin: ${led_pin}
+    restore_mode: ALWAYS_OFF
+    entity_category: DIAGNOSTIC
+
+interval:
+  - interval: 200ms
+    then:
+      - lambda: |-
+          static bool led_on = false;
+          if (id(wifi_ok)) {
+            led_on = false;
+          } else {
+            led_on = !led_on;
+          }
+          if (led_on) {
+            id(status_led).turn_on();
+          } else {
+            id(status_led).turn_off();
+          }
+
+  # 长按到时即动作, 不等松开(50ms 检测, 一次按下仅触发一次)
+  - interval: 50ms
+    then:
+      - lambda: |-
+          if (!id(boot_key).state || id(long_press_fired))
+            return;
+          const uint32_t held = millis() - id(key_down_ms);
+          if (id(page_no) == 4 && held >= 5000) {
+            // WiFi 页(索引4): 按住满 5s 立即清空 WiFi 并重启
+            id(long_press_fired) = true;
+            id(wifi_reset_button).press();
+          } else if (id(page_no) <= 2 && held >= 3000) {
+            // page1-3(索引0/1/2): 按住满 3s 立即切换 TDS(ppm)/EC(uS/cm)
+            id(long_press_fired) = true;
+            id(unit_ppm) = !id(unit_ppm);
+          }
+
+  # HA 上传: 每 5s 检查一次, 数值(0.1 精度)未变化则不 publish
+  - interval: 5s
+    then:
+      - lambda: |-
+          static float last_tds_1 = NAN, last_tds_2 = NAN;
+          static float last_temp_1 = NAN, last_temp_2 = NAN;
+          auto q = [](float v) -> float {
+            return std::isnan(v) ? NAN : std::round(v * 10.0f) / 10.0f;
+          };
+          auto publish_if_changed = [&](sensor::Sensor *src, sensor::Sensor *dst, float &last) {
+            const float v = src->state;
+            if (std::isnan(v))
+              return;
+            const float qv = q(v);
+            if (std::isnan(last) || qv != q(last)) {
+              last = v;
+              dst->publish_state(v);
+            }
+          };
+          publish_if_changed(id(disp_tds_1), id(tds_1), last_tds_1);
+          publish_if_changed(id(disp_tds_2), id(tds_2), last_tds_2);
+          publish_if_changed(id(disp_temp_1), id(temp_1), last_temp_1);
+          publish_if_changed(id(disp_temp_2), id(temp_2), last_temp_2);
+
+sensor:
+  # 芯片内校准信息 (0x81/0x82 回包), 切到校准页或按 HA 按钮时读取
+  - platform: template
+    id: chip_cal_tds_1
+    name: "通道1 芯片TDS校准值"
+    unit_of_measurement: "ppm"
+    accuracy_decimals: 1
+    entity_category: DIAGNOSTIC
+  - platform: template
+    id: chip_cal_tds_2
+    name: "通道2 芯片TDS校准值"
+    unit_of_measurement: "ppm"
+    accuracy_decimals: 1
+    entity_category: DIAGNOSTIC
+  - platform: template
+    id: chip_cal_temp_1
+    name: "通道1 芯片温度校准值"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    entity_category: DIAGNOSTIC
+  - platform: template
+    id: chip_cal_temp_2
+    name: "通道2 芯片温度校准值"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    entity_category: DIAGNOSTIC
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi 信号强度"
+    update_interval: 5s
+    entity_category: DIAGNOSTIC
+  - platform: template
+    id: tds_1
+    name: "通道1 TDS"
+    unit_of_measurement: "ppm"
+    accuracy_decimals: 1
+    icon: "mdi:water"
+  - platform: template
+    id: tds_2
+    name: "通道2 TDS"
+    unit_of_measurement: "ppm"
+    accuracy_decimals: 1
+    icon: "mdi:water"
+  - platform: template
+    id: temp_1
+    name: "通道1 温度"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+  - platform: template
+    id: temp_2
+    name: "通道2 温度"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+  # 显示用内部实体: 每通道 250ms 采样, 4 次平均后 1s 刷新; 不直接上传 HA
+  - platform: template
+    id: disp_tds_1
+    name: "Display CH1 TDS"
+    internal: true
+  - platform: template
+    id: disp_tds_2
+    name: "Display CH2 TDS"
+    internal: true
+  - platform: template
+    id: disp_temp_1
+    name: "Display CH1 Temp"
+    internal: true
+  - platform: template
+    id: disp_temp_2
+    name: "Display CH2 Temp"
+    internal: true
+
+text_sensor:
+  - platform: wifi_info
+    ssid:
+      id: wifi_ssid
+      name: "WiFi 名称"
+      entity_category: DIAGNOSTIC
+    ip_address:
+      id: wifi_ip
+      name: "WiFi IP地址"
+      entity_category: DIAGNOSTIC
+  - platform: template
+    id: cal_status
+    name: "校准状态"
+    entity_category: DIAGNOSTIC
+  - platform: template
+    id: cal_read_state
+    name: "校准读取状态"
+    entity_category: DIAGNOSTIC
+
+# HA 中可输入校准值。TDS 输入单位 ppm（下发按 uS/cm×10：500ppm→10000），温度输入单位 ℃。
+number:
+  - platform: template
+    id: cal_tds_1
+    name: "通道1 TDS校准值"
+    unit_of_measurement: "ppm"
+    min_value: 0
+    max_value: 3000
+    step: 0.1
+    initial_value: "500.0"
+    optimistic: true
+    restore_value: true
+    entity_category: CONFIG
+  - platform: template
+    id: cal_tds_2
+    name: "通道2 TDS校准值"
+    unit_of_measurement: "ppm"
+    min_value: 0
+    max_value: 3000
+    step: 0.1
+    initial_value: "500.0"
+    optimistic: true
+    restore_value: true
+    entity_category: CONFIG
+  - platform: template
+    id: cal_temp_1
+    name: "通道1 温度校准值"
+    unit_of_measurement: "°C"
+    min_value: 0
+    max_value: 99
+    step: 0.1
+    initial_value: "25.0"
+    optimistic: true
+    restore_value: true
+    entity_category: CONFIG
+  - platform: template
+    id: cal_temp_2
+    name: "通道2 温度校准值"
+    unit_of_measurement: "°C"
+    min_value: 0
+    max_value: 99
+    step: 0.1
+    initial_value: "25.0"
+    optimistic: true
+    restore_value: true
+    entity_category: CONFIG
+
+button:
+  # WiFi 页长按 5s 触发；清空 ESPHome 全部偏好(含保存的 WiFi 凭据)并重启
+  - platform: factory_reset
+    id: wifi_reset_button
+    internal: true
+  - platform: template
+    id: btn_tds_cal_1
+    name: "通道1 TDS校准"
+    entity_category: CONFIG
+    on_press:
+      - lambda: 'id(tds_hub).send_tds_cal(1, id(cal_tds_1).state);'
+  - platform: template
+    id: btn_tds_cal_2
+    name: "通道2 TDS校准"
+    entity_category: CONFIG
+    on_press:
+      - lambda: 'id(tds_hub).send_tds_cal(2, id(cal_tds_2).state);'
+  - platform: template
+    id: btn_temp_cal_1
+    name: "通道1 温度校准"
+    entity_category: CONFIG
+    on_press:
+      - lambda: 'id(tds_hub).send_temp_cal(1, id(cal_temp_1).state);'
+  - platform: template
+    id: btn_temp_cal_2
+    name: "通道2 温度校准"
+    entity_category: CONFIG
+    on_press:
+      - lambda: 'id(tds_hub).send_temp_cal(2, id(cal_temp_2).state);'
+  - platform: template
+    id: btn_read_cal
+    name: "读取芯片校准信息"
+    entity_category: DIAGNOSTIC
+    on_press:
+      - lambda: 'id(tds_hub).read_calibration();'
+
+# 串口协议解析 / 轮询 / 校准指令发送
+tds_uart:
+  id: tds_hub
+  uart_id: tds_bus
+  tds_sensor_1: disp_tds_1
+  tds_sensor_2: disp_tds_2
+  temp_sensor_1: disp_temp_1
+  temp_sensor_2: disp_temp_2
+  status_text_sensor: cal_status
+  cal_tds_1: chip_cal_tds_1
+  cal_tds_2: chip_cal_tds_2
+  cal_temp_1: chip_cal_temp_1
+  cal_temp_2: chip_cal_temp_2
+  cal_state_text_sensor: cal_read_state
