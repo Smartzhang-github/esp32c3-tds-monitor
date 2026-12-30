@@ -118,12 +118,6 @@ USB 口仅用于烧录与调试，配置为 `logger.level: NONE`，应用运行�
 - 校准操作与协议细节 → [`docs/PROTOCOL.md`](docs/PROTOCOL.md)
 - 离线预览 UI → [`tools/README.md`](tools/README.md)
 
-## 已知事项
-
-- 校准信息回包 `0x81` / `0x82` 的字段编号在协议文档正文与示例之间存在差异；当前实现按 Rev1.60 正文字段解析（详见 `docs/PROTOCOL.md`），不同批次模块建议实机抓包确认后再用于生产校准。
-- ESPHome 2026.12.1 不支持在实体上自定义 `object_id`；修改中文 `name` 会导致 HA 的 `entity_id` 重新生成，已有仪表盘或自动化需同步更新。
-- OLED 的 SPI 模式须为 `MODE0` / `1MHz`（龙丘 LQ12864 类 SSD1306 模块）；若使用其他屏，请按模块资料调整 `spi_mode` 与 `data_rate`。
-
 ## 许可
 
 [MIT](LICENSE) — 允许商用、修改与再分发，需保留版权声明。硬件原理图与厂商协议文档版权归各自所有者所有，本仓库不包含第三方 PDF 或字模源文件。
